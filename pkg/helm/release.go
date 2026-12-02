@@ -6,6 +6,7 @@ import (
 
 	"github.com/blang/semver/v4"
 	"helm.sh/helm/v3/pkg/action"
+	"helm.sh/helm/v3/pkg/chartutil"
 	"helm.sh/helm/v3/pkg/release"
 	"helm.sh/helm/v3/pkg/storage/driver"
 )
@@ -51,7 +52,17 @@ func (helmClient *Client) GetCurrentRelease(name string) (*Release, error) {
 }
 
 func (helmClient *Client) Install(ctx context.Context, name string, chart *Chart, values map[string]interface{}) (*Release, error) {
-	var err error
+	// An upgrade can fall back to Install when release history exists without a deployed revision.
+	_, err := helmClient.cfg.Releases.Last(name)
+	switch {
+	case errors.Is(err, driver.ErrReleaseNotFound):
+		values, err = sensorScraperInstallValues(chart, values)
+		if err != nil {
+			return nil, err
+		}
+	case err != nil:
+		return nil, err
+	}
 
 	client := action.NewInstall(helmClient.cfg)
 	client.Wait = false
@@ -65,6 +76,39 @@ func (helmClient *Client) Install(ctx context.Context, name string, chart *Chart
 	}
 
 	return &release, nil
+}
+
+func sensorScraperInstallValues(chart *Chart, values map[string]interface{}) (map[string]interface{}, error) {
+	const scraperPath = "agent.sensor.receivers.metricsscraper.enabled"
+
+	if _, err := chartutil.Values(values).PathValue(scraperPath); err == nil {
+		return values, nil
+	}
+
+	effective, err := chartutil.CoalesceValues(chart.Chart, values)
+	if err != nil {
+		return nil, err
+	}
+	kubernetes, _ := effective.PathValue("isk8s")
+	agentEnabled, _ := effective.PathValue("global.agent.enabled")
+	collectionEnabled, _ := effective.PathValue("agent.sensor.collectionEnabled")
+	scraperEnabled, _ := effective.PathValue(scraperPath)
+	customMetricsEnabled, _ := effective.PathValue("custom-metrics.enabled")
+	_, legacySetting := effective.PathValue("agent.sensor.metricIngestor.scraperEnabled")
+	if kubernetes != true || agentEnabled != true || collectionEnabled != true ||
+		scraperEnabled != false || customMetricsEnabled != false || legacySetting == nil {
+		return values, nil
+	}
+
+	return chartutil.MergeTables(map[string]interface{}{
+		"agent": map[string]interface{}{
+			"sensor": map[string]interface{}{
+				"receivers": map[string]interface{}{
+					"metricsscraper": map[string]interface{}{"enabled": true},
+				},
+			},
+		},
+	}, values), nil
 }
 
 func (helmClient *Client) Upgrade(ctx context.Context, name string, chart *Chart, values map[string]interface{}) (*Release, error) {
